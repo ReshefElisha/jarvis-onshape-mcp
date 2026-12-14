@@ -518,3 +518,92 @@ class TestDocumentManager:
         with pytest.raises(Exception) as exc_info:
             await document_manager.delete_document("doc_abc")
         assert "Forbidden" in str(exc_info.value)
+
+
+class TestOwnedDocumentSearch:
+    """Owner-filtered search and the paging scan behind find_my_documents."""
+
+    @pytest.fixture
+    def document_manager(self, onshape_client):
+        return DocumentManager(onshape_client)
+
+    @staticmethod
+    def _item(index, name, description=None):
+        return {
+            "id": f"doc{index}",
+            "name": name,
+            "description": description,
+            "createdAt": "2024-01-01T00:00:00Z",
+            "modifiedAt": "2024-01-02T00:00:00Z",
+            "owner": {"id": "user1", "name": "Me"},
+        }
+
+    @pytest.mark.asyncio
+    async def test_search_passes_owner_filter_and_offset(self, document_manager, onshape_client):
+        onshape_client.get = AsyncMock(return_value={"items": []})
+
+        await document_manager.search_documents(query="light", document_filter="1", offset=20)
+
+        params = onshape_client.get.call_args[1]["params"]
+        assert params == {"q": "light", "limit": 20, "offset": 20, "filter": "1"}
+
+    @pytest.mark.asyncio
+    async def test_search_without_filter_sends_none(self, document_manager, onshape_client):
+        onshape_client.get = AsyncMock(return_value={"items": []})
+
+        await document_manager.search_documents(query="light")
+
+        assert "filter" not in onshape_client.get.call_args[1]["params"]
+
+    @pytest.mark.asyncio
+    async def test_find_owned_pages_until_short_page(self, document_manager, onshape_client):
+        page1 = [self._item(i, f"Part {i}") for i in range(20)]
+        page2 = [self._item(i, f"Part {i}") for i in range(20, 39)]
+        page2.append(self._item(99, "Holiday light strip"))
+        page3 = [self._item(100, "Bracket", "holds a LIGHT strip on stucco")]
+        onshape_client.get = AsyncMock(
+            side_effect=[{"items": page1}, {"items": page2}, {"items": page3}]
+        )
+
+        matches, scanned, truncated = await document_manager.find_owned_documents("light STRIP")
+
+        assert [doc.id for doc in matches] == ["doc99", "doc100"]
+        assert scanned == 41
+        assert truncated is False
+        calls = onshape_client.get.call_args_list
+        assert [call[1]["params"]["offset"] for call in calls] == [0, 20, 40]
+        assert all(call[1]["params"]["filter"] == "1" for call in calls)
+        assert all(call[1]["params"]["limit"] == 20 for call in calls)
+
+    @pytest.mark.asyncio
+    async def test_find_owned_requires_every_word(self, document_manager, onshape_client):
+        onshape_client.get = AsyncMock(
+            return_value={"items": [self._item(1, "Light"), self._item(2, "Strip light")]}
+        )
+
+        matches, _, _ = await document_manager.find_owned_documents("light strip")
+
+        assert [doc.id for doc in matches] == ["doc2"]
+
+    @pytest.mark.asyncio
+    async def test_find_owned_empty_query_lists_all(self, document_manager, onshape_client):
+        onshape_client.get = AsyncMock(
+            return_value={"items": [self._item(1, "A"), self._item(2, "B")]}
+        )
+
+        matches, scanned, _ = await document_manager.find_owned_documents("")
+
+        assert len(matches) == 2 and scanned == 2
+
+    @pytest.mark.asyncio
+    async def test_find_owned_reports_truncation(self, document_manager, onshape_client):
+        full_page = {"items": [self._item(i, f"Part {i}") for i in range(20)]}
+        onshape_client.get = AsyncMock(return_value=full_page)
+
+        _, scanned, truncated = await document_manager.find_owned_documents(
+            "part", max_documents=40
+        )
+
+        assert scanned == 40
+        assert truncated is True
+        assert onshape_client.get.call_count == 2

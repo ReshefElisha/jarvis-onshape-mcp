@@ -21,7 +21,7 @@ load_dotenv(os.path.join(_package_dir, ".env"))
 from .api.client import OnshapeClient, OnshapeCredentials
 from .api.partstudio import PartStudioManager
 from .api.variables import VariableManager
-from .api.documents import DocumentManager
+from .api.documents import DOCUMENTS_PAGE_SIZE, DocumentManager
 from .builders.sketch import SketchBuilder, SketchPlane
 from .api.sketch_inspect import inspect_sketch as _inspect_sketch_feature, list_sketches as _list_sketches
 from .api.sketch_render import render_sketch_png as _render_sketch_png
@@ -86,7 +86,8 @@ call.
 ### Documents
 - create_document — new doc. Returns (document_id, workspace_id, part_studio_id) in ONE call.
 - get_document_summary / get_document — structure and metadata
-- list_documents / search_documents — find existing
+- find_my_documents — find one of YOUR documents by name (owned only, no 20-result cap)
+- list_documents / search_documents — page or search; search defaults to owned documents
 - get_elements / find_part_studios / get_parts — enumerate within a workspace
 - create_part_studio / create_assembly — new elements inside a doc
 - delete_document / delete_feature / delete_feature_by_name — cleanup
@@ -568,7 +569,11 @@ async def list_tools() -> list[Tool]:
         ),
         Tool(
             name="list_documents",
-            description="List documents in your Onshape account with optional filtering and sorting",
+            description=(
+                "List documents in your Onshape account with optional filtering and sorting. "
+                "Onshape returns at most 20 per call: pass offset (20, 40, ...) for later pages. "
+                "To find a document of your own by name, use find_my_documents instead."
+            ),
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -592,26 +597,79 @@ async def list_tools() -> list[Tool]:
                     },
                     "limit": {
                         "type": "integer",
-                        "description": "Maximum number of documents to return",
+                        "description": "Documents to return, at most 20 (Onshape's page size)",
                         "default": 20,
+                        "minimum": 1,
+                        "maximum": 20,
+                    },
+                    "offset": {
+                        "type": "integer",
+                        "description": "Number of documents to skip, for paging",
+                        "default": 0,
+                        "minimum": 0,
                     },
                 },
             },
         ),
         Tool(
             name="search_documents",
-            description="Search for documents by name or description",
+            description=(
+                "Search for documents by name or description with Onshape's own search. "
+                "Searches only documents you own unless filterType says otherwise; "
+                "filterType 'all' also returns every public document, which on a busy "
+                "account buries your own. At most 20 results per call."
+            ),
             inputSchema={
                 "type": "object",
                 "properties": {
                     "query": {"type": "string", "description": "Search query string"},
+                    "filterType": {
+                        "type": "string",
+                        "enum": ["owned", "created", "shared", "all"],
+                        "description": "Which documents to search",
+                        "default": "owned",
+                    },
                     "limit": {
                         "type": "integer",
-                        "description": "Maximum number of results",
+                        "description": "Results to return, at most 20 (Onshape's page size)",
                         "default": 20,
+                        "minimum": 1,
+                        "maximum": 20,
+                    },
+                    "offset": {
+                        "type": "integer",
+                        "description": "Number of results to skip, for paging",
+                        "default": 0,
+                        "minimum": 0,
                     },
                 },
                 "required": ["query"],
+            },
+        ),
+        Tool(
+            name="find_my_documents",
+            description=(
+                "Find documents you own by name. Pages through your whole document list "
+                "and matches on the name and description, so the result never includes "
+                "public or other people's documents and is not capped at 20. Every word "
+                "of the query must appear (case-insensitive); an empty query lists "
+                "everything you own. Use this first when looking for one of your documents."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Words to look for in the name or description",
+                        "default": "",
+                    },
+                    "filterType": {
+                        "type": "string",
+                        "enum": ["owned", "created", "shared"],
+                        "description": "Which of your documents to scan",
+                        "default": "owned",
+                    },
+                },
             },
         ),
         Tool(
@@ -3238,7 +3296,8 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
                 filter_type=filter_type,
                 sort_by=arguments.get("sortBy", "modifiedAt"),
                 sort_order=arguments.get("sortOrder", "desc"),
-                limit=arguments.get("limit", 20),
+                limit=min(int(arguments.get("limit", 20)), DOCUMENTS_PAGE_SIZE),
+                offset=int(arguments.get("offset", 0)),
             )
 
             if not documents:
@@ -3255,8 +3314,18 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
                 ]
             )
 
+            offset = int(arguments.get("offset", 0))
+            more = (
+                f"\n\nThis is a full page: call again with offset={offset + len(documents)} "
+                "for the next one."
+                if len(documents) >= DOCUMENTS_PAGE_SIZE
+                else ""
+            )
             return [
-                TextContent(type="text", text=f"Found {len(documents)} document(s):\n\n{doc_list}")
+                TextContent(
+                    type="text",
+                    text=f"Found {len(documents)} document(s) from offset {offset}:\n\n{doc_list}{more}",
+                )
             ]
         except httpx.HTTPStatusError as e:
             logger.error(f"API error listing documents: {e.response.status_code}")
@@ -3277,8 +3346,12 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
 
     elif name == "search_documents":
         try:
+            search_filter_map = {"all": None, "owned": "1", "created": "4", "shared": "5"}
             documents = await document_manager.search_documents(
-                query=arguments["query"], limit=arguments.get("limit", 20)
+                query=arguments["query"],
+                limit=min(int(arguments.get("limit", 20)), DOCUMENTS_PAGE_SIZE),
+                document_filter=search_filter_map.get(arguments.get("filterType", "owned"), "1"),
+                offset=int(arguments.get("offset", 0)),
             )
 
             if not documents:
@@ -3290,7 +3363,10 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
 
             doc_list = "\n\n".join(
                 [
-                    f"**{doc.name}**\n" f"  ID: {doc.id}\n" f"  Modified: {doc.modified_at}"
+                    f"**{doc.name}**\n"
+                    f"  ID: {doc.id}\n"
+                    f"  Modified: {doc.modified_at}\n"
+                    f"  Owner: {doc.owner_name or doc.owner_id}"
                     for doc in documents
                 ]
             )
@@ -3317,6 +3393,55 @@ async def call_tool(name: str, arguments: Any) -> list[TextContent | ImageConten
                     text=f"Error searching documents: {str(e)}",
                 )
             ]
+
+    elif name == "find_my_documents":
+        try:
+            query = arguments.get("query", "") or ""
+            find_filter_map = {"owned": "1", "created": "4", "shared": "5"}
+            matches, scanned, truncated = await document_manager.find_owned_documents(
+                query=query,
+                document_filter=find_filter_map.get(arguments.get("filterType", "owned"), "1"),
+            )
+
+            scope = (
+                f"scanned {scanned} document(s)"
+                + (", stopped at the scan limit before the end of the list" if truncated else "")
+            )
+            if not matches:
+                return [
+                    TextContent(
+                        type="text",
+                        text=f"No documents of yours match '{query}' ({scope}).",
+                    )
+                ]
+
+            doc_list = "\n\n".join(
+                [
+                    f"**{doc.name}**\n"
+                    f"  ID: {doc.id}\n"
+                    f"  Modified: {doc.modified_at}\n"
+                    f"  Owner: {doc.owner_name or doc.owner_id}"
+                    + (f"\n  Description: {doc.description}" if doc.description else "")
+                    for doc in matches
+                ]
+            )
+            return [
+                TextContent(
+                    type="text",
+                    text=f"Found {len(matches)} of your document(s) matching '{query}' ({scope}):\n\n{doc_list}",
+                )
+            ]
+        except httpx.HTTPStatusError as e:
+            logger.error(f"API error finding documents: {e.response.status_code}")
+            return [
+                TextContent(
+                    type="text",
+                    text=f"Error finding documents: API returned {e.response.status_code}.",
+                )
+            ]
+        except Exception as e:
+            logger.exception("Unexpected error finding documents")
+            return [TextContent(type="text", text=f"Error finding documents: {str(e)}")]
 
     elif name == "get_document":
         try:

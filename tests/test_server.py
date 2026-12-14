@@ -82,6 +82,7 @@ class TestListTools:
 
         assert "list_documents" in tool_names
         assert "search_documents" in tool_names
+        assert "find_my_documents" in tool_names
         assert "get_document" in tool_names
         assert "get_document_summary" in tool_names
         assert "find_part_studios" in tool_names
@@ -691,6 +692,68 @@ class TestDocumentOperations:
 
         assert isinstance(result, list)
         assert "Test Document" in result[0].text
+
+    @pytest.mark.asyncio
+    @patch("onshape_mcp.server.document_manager")
+    async def test_search_documents_defaults_to_owned(self, mock_document_manager):
+        """Search must not reach public documents unless asked to."""
+        mock_document_manager.search_documents = AsyncMock(return_value=[])
+
+        await call_tool("search_documents", {"query": "light"})
+
+        kwargs = mock_document_manager.search_documents.call_args[1]
+        assert kwargs["document_filter"] == "1"
+        assert kwargs["offset"] == 0
+
+    @pytest.mark.asyncio
+    @patch("onshape_mcp.server.document_manager")
+    async def test_search_documents_all_sends_no_filter(self, mock_document_manager):
+        mock_document_manager.search_documents = AsyncMock(return_value=[])
+
+        await call_tool("search_documents", {"query": "light", "filterType": "all"})
+
+        assert mock_document_manager.search_documents.call_args[1]["document_filter"] is None
+
+    @pytest.mark.asyncio
+    @patch("onshape_mcp.server.document_manager")
+    async def test_list_documents_clamps_limit_and_passes_offset(self, mock_document_manager):
+        mock_document_manager.list_documents = AsyncMock(return_value=[])
+
+        await call_tool("list_documents", {"limit": 100, "offset": 40})
+
+        kwargs = mock_document_manager.list_documents.call_args[1]
+        assert kwargs["limit"] == 20
+        assert kwargs["offset"] == 40
+
+    @pytest.mark.asyncio
+    @patch("onshape_mcp.server.document_manager")
+    async def test_find_my_documents(self, mock_document_manager):
+        from datetime import datetime
+        doc = DocumentInfo(
+            id="doc1",
+            name="Holiday light strip",
+            createdAt=datetime(2024, 1, 1),
+            modifiedAt=datetime(2024, 1, 1),
+            ownerId="user1",
+            ownerName="Me",
+        )
+        mock_document_manager.find_owned_documents = AsyncMock(return_value=([doc], 87, False))
+
+        result = await call_tool("find_my_documents", {"query": "light"})
+
+        assert "Holiday light strip" in result[0].text
+        assert "scanned 87" in result[0].text
+        kwargs = mock_document_manager.find_owned_documents.call_args[1]
+        assert kwargs == {"query": "light", "document_filter": "1"}
+
+    @pytest.mark.asyncio
+    @patch("onshape_mcp.server.document_manager")
+    async def test_find_my_documents_none(self, mock_document_manager):
+        mock_document_manager.find_owned_documents = AsyncMock(return_value=([], 87, False))
+
+        result = await call_tool("find_my_documents", {"query": "zzz"})
+
+        assert "No documents of yours match" in result[0].text
 
     @pytest.mark.asyncio
     @patch("onshape_mcp.server.document_manager")

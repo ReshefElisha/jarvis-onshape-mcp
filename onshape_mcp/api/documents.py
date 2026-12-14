@@ -1,9 +1,12 @@
 """Document management for Onshape projects and documents."""
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from datetime import datetime
 from pydantic import BaseModel, Field
 from .client import OnshapeClient
+
+# Onshape's /documents endpoint answers 400 to a limit above this.
+DOCUMENTS_PAGE_SIZE = 20
 
 
 class DocumentInfo(BaseModel):
@@ -146,47 +149,118 @@ class DocumentManager:
             thumbnail=thumbnail_url,
         )
 
+    @staticmethod
+    def _parse_document(doc_data: Dict[str, Any]) -> DocumentInfo:
+        """Build a DocumentInfo from one item of a /documents response."""
+        thumbnail_data = doc_data.get("thumbnail")
+        thumbnail_url = None
+        if thumbnail_data and isinstance(thumbnail_data, dict):
+            thumbnail_url = thumbnail_data.get("href")
+
+        return DocumentInfo(
+            id=doc_data.get("id"),
+            name=doc_data.get("name"),
+            createdAt=doc_data.get("createdAt"),
+            modifiedAt=doc_data.get("modifiedAt"),
+            ownerId=doc_data.get("owner", {}).get("id", ""),
+            ownerName=doc_data.get("owner", {}).get("name"),
+            public=doc_data.get("public", False),
+            description=doc_data.get("description"),
+            thumbnail=thumbnail_url,
+        )
+
     async def search_documents(
-        self, query: str, limit: int = 20, document_filter: int = 0
+        self,
+        query: str,
+        limit: int = 20,
+        document_filter: Optional[str] = None,
+        offset: int = 0,
     ) -> List[DocumentInfo]:
         """Search for documents by name or description.
 
         Args:
             query: Search query string
-            limit: Maximum number of results
-            document_filter: Filter type (0=all, 1=owned, 4=created, 5=shared)
+            limit: Maximum number of results (Onshape rejects more than 20)
+            document_filter: Filter type ("1"=owned, "4"=created, "5"=shared).
+                None searches everything the account can see, public
+                documents included.
+            offset: Offset for pagination
 
         Returns:
             List of matching documents
         """
-        params = {"q": query, "limit": limit}
+        params: Dict[str, Any] = {"q": query, "limit": limit, "offset": offset}
+        if document_filter:
+            params["filter"] = document_filter
 
         response = await self.client.get("/api/v6/documents", params=params)
 
         documents = []
         for doc_data in response.get("items", []):
             try:
-                thumbnail_data = doc_data.get("thumbnail")
-                thumbnail_url = None
-                if thumbnail_data and isinstance(thumbnail_data, dict):
-                    thumbnail_url = thumbnail_data.get("href")
-
-                doc = DocumentInfo(
-                    id=doc_data.get("id"),
-                    name=doc_data.get("name"),
-                    createdAt=doc_data.get("createdAt"),
-                    modifiedAt=doc_data.get("modifiedAt"),
-                    ownerId=doc_data.get("owner", {}).get("id", ""),
-                    ownerName=doc_data.get("owner", {}).get("name"),
-                    public=doc_data.get("public", False),
-                    description=doc_data.get("description"),
-                    thumbnail=thumbnail_url,
-                )
-                documents.append(doc)
+                documents.append(self._parse_document(doc_data))
             except Exception:
                 continue
 
         return documents
+
+    async def find_owned_documents(
+        self,
+        query: str = "",
+        document_filter: str = "1",
+        max_documents: int = 2000,
+    ) -> Tuple[List[DocumentInfo], int, bool]:
+        """Page through every document of one kind and match names locally.
+
+        The /documents endpoint returns at most 20 items per request, and its
+        own text search ranks public documents alongside the account's. This
+        walks the whole filtered list instead and matches on this side, so
+        the result holds only documents the filter admits.
+
+        Args:
+            query: Words to look for, case-insensitively, in the name or
+                description. Every word must appear. Empty matches all.
+            document_filter: Filter type ("1"=owned, "4"=created, "5"=shared)
+            max_documents: Stop after scanning this many documents
+
+        Returns:
+            (matches, number of documents scanned, whether the scan stopped
+            at max_documents before reaching the end)
+        """
+        words = query.lower().split()
+        matches: List[DocumentInfo] = []
+        scanned = 0
+        offset = 0
+
+        while scanned < max_documents:
+            response = await self.client.get(
+                "/api/v6/documents",
+                params={
+                    "filter": document_filter,
+                    "sortColumn": "modifiedAt",
+                    "sortOrder": "desc",
+                    "limit": DOCUMENTS_PAGE_SIZE,
+                    "offset": offset,
+                },
+            )
+            items = response.get("items", [])
+            for doc_data in items:
+                scanned += 1
+                haystack = (
+                    f"{doc_data.get('name') or ''} {doc_data.get('description') or ''}".lower()
+                )
+                if not all(word in haystack for word in words):
+                    continue
+                try:
+                    matches.append(self._parse_document(doc_data))
+                except Exception:
+                    continue
+
+            if len(items) < DOCUMENTS_PAGE_SIZE:
+                return matches, scanned, False
+            offset += DOCUMENTS_PAGE_SIZE
+
+        return matches, scanned, True
 
     async def get_workspaces(self, document_id: str) -> List[WorkspaceInfo]:
         """Get all workspaces in a document.
